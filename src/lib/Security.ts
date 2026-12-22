@@ -28,6 +28,24 @@ export function registerSecret(value: unknown): void {
 	if (escaped !== value) secrets.add(escaped);
 }
 
+/**
+ * Register every string logged under a credential-like key (`username`,
+ * `password`, `authToken`, ...) anywhere in `value`, e.g. the argument of
+ * `Config.change()` at a first login, which no one has registered yet.
+ */
+export function registerSecretsIn(
+	value: unknown,
+	seen = new WeakSet<object>()
+): void {
+	if (value === null || typeof value !== "object" || seen.has(value)) return;
+	if (value instanceof ArrayBuffer || ArrayBuffer.isView(value)) return;
+	seen.add(value);
+	for (const [key, item] of Object.entries(value)) {
+		if (SENSITIVE_KEY.test(key)) registerSecret(item);
+		else registerSecretsIn(item, seen);
+	}
+}
+
 /** Forget all registered secrets (tests only; the registry is process-wide). */
 export function forgetSecrets(): void {
 	secrets.clear();

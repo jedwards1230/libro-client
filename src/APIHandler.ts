@@ -20,6 +20,14 @@ export class ApiError extends Error {
 	}
 }
 
+/** The server rejected the session token (HTTP 401 or 403): only a new login can help. */
+export function isAuthError(error: unknown): boolean {
+	return (
+		error instanceof ApiError &&
+		(error.status === 401 || error.status === 403)
+	);
+}
+
 // Libro.fm has no public API; endpoints and required headers are reverse-engineered
 // from the official Android app (fm.libro.librofm). The most current source is the
 // weekly APK probe in https://github.com/Bookclerk/bookclerk

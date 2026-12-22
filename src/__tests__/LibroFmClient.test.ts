@@ -183,7 +183,7 @@ describe("LibroFmClient", () => {
 		}
 
 		function makeClient(config: Config) {
-			return new LibroFmClient(config, {} as State);
+			return new LibroFmClient({ config, state: {} as State });
 		}
 
 		function loginReturns(token: string) {
