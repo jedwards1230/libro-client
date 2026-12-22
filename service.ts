@@ -1,4 +1,6 @@
-import LibroFmClient from "@/LibroFmClient";
+import LibroFmClient, { CredentialsError } from "@/LibroFmClient";
+import { parallelDownloads, pollIntervalMs } from "@/lib/Config";
+import { mapWithLimit } from "@/lib/Concurrency";
 import { createJsonLog } from "@/lib/LogFormat";
 import { useJsonConsole } from "@/lib/Logger";
 import { metrics, startMetricsServer } from "@/lib/Metrics";
@@ -7,11 +9,33 @@ import { metrics, startMetricsServer } from "@/lib/Metrics";
 useJsonConsole();
 const log = createJsonLog("service");
 
+// sysexits EX_CONFIG: a configuration problem that a restart won't fix.
+const EX_CONFIG = 78;
+
+/** Logging in again with the same credentials is pointless: stop instead. */
+const stopForCredentials = (error: CredentialsError): never => {
+	log.error(
+		`${error.message} Stopping the service: retrying with the same credentials won't help. ` +
+			"Fix LIBROFM_USERNAME / LIBROFM_PASSWORD (a username saved in data/config/config.json takes precedence) and start it again."
+	);
+	process.exit(EX_CONFIG);
+};
+
+// Read before logging in, so a bad setting fails right away.
+const pollInterval = pollIntervalMs();
+const downloadsAtOnce = parallelDownloads();
+
 startMetricsServer();
 
 // Only the service logs in again on its own; the CLI prompts instead.
 const client = new LibroFmClient({ autoRelogin: true });
-await client.init();
+try {
+	await client.init();
+} catch (error) {
+	if (error instanceof CredentialsError) stopForCredentials(error);
+	// Network trouble or Libro.fm down: a later check logs in again.
+	log.error("Could not log in yet; trying again at a later check", { error });
+}
 
 const scanLibrary = async () => {
 	log.info("Checking for new books...");
@@ -34,40 +58,30 @@ const scanLibrary = async () => {
 
 let overwrite = false;
 let keepZip = false;
+// The scan already holds each new book from the library; no second fetch.
 const downloadBooks = async (newBooks: Audiobook[]) => {
-	const isbns = newBooks.map((book) => book.isbn);
 	log.info("Downloading new books...");
 
-	const audiobookLibrary = await client.getLibrary();
-
-	const promisedBooks = isbns.map(async (isbn) => {
-		log.info(`Searching library for ISBN: ${isbn}`, { isbn });
-		const book = audiobookLibrary[isbn];
-		if (book) {
-			log.info(`Downloading: ${book.title}`, { isbn });
-			try {
-				const filepath = await client.downloadBook(
-					book,
-					overwrite,
-					keepZip
-				);
-				if (filepath) {
-					log.info(`Downloaded ${book.title}`, { isbn });
-					metrics.recordDownload();
-					return book;
-				} else {
-					log.info("No new books downloaded", { isbn });
-				}
-			} catch (error) {
-				metrics.recordDownloadError();
-				log.error("Download failed", { error, isbn });
+	// At most `downloadsAtOnce` books at a time (a first run on a large library
+	// would otherwise start them all at once); the next starts as soon as one
+	// finishes.
+	const books = await mapWithLimit(newBooks, downloadsAtOnce, async (book) => {
+		const { isbn } = book;
+		log.info(`Downloading: ${book.title}`, { isbn });
+		try {
+			const filepath = await client.downloadBook(book, overwrite, keepZip);
+			if (filepath) {
+				log.info(`Downloaded ${book.title}`, { isbn });
+				metrics.recordDownload();
+				return book;
+			} else {
+				log.info("No new books downloaded", { isbn });
 			}
-		} else {
-			log.warn(`No book found with ISBN: ${isbn}`, { isbn });
+		} catch (error) {
+			metrics.recordDownloadError();
+			log.error("Download failed", { error, isbn });
 		}
 	});
-
-	const books = await Promise.all(promisedBooks);
 	const count = books.filter((book) => book).length;
 
 	log.info(`Downloaded ${count} new books.`, { count });
@@ -75,10 +89,8 @@ const downloadBooks = async (newBooks: Audiobook[]) => {
 
 let isRunning = false;
 const runService = async () => {
-	if (isRunning) {
-		//console.debug("Service is already running. Skipping this iteration.");
-		return;
-	}
+	// A check still running (a long download) skips the ones that come due.
+	if (isRunning) return;
 
 	isRunning = true;
 
@@ -93,14 +105,18 @@ const runService = async () => {
 			}
 		}
 	} catch (error) {
+		if (error instanceof CredentialsError) stopForCredentials(error);
 		log.error("Sync run failed", { error });
 	} finally {
 		isRunning = false;
 	}
 };
 
+log.info(
+	`Checking for new books every ${pollInterval / 60_000} minutes, downloading up to ${downloadsAtOnce} at a time.`
+);
 runService();
-setInterval(runService, 30000);
+setInterval(runService, pollInterval);
 
 process.on("SIGINT", () => {
 	log.info("Exiting...");

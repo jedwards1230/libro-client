@@ -9,6 +9,7 @@ import {
 	redactArgs,
 	redactFormat,
 } from "./LogFormat";
+import { registerSecret, registerSecretsIn, scrubString } from "./Security";
 
 if (fs.existsSync(LOGS_DIR)) {
 	fs.readdirSync(LOGS_DIR).forEach((file) => {
@@ -60,20 +61,51 @@ function getPrettyFormat() {
 	});
 }
 
+const MESSAGE = Symbol.for("message");
+
+/**
+ * Last step of every transport: registered secrets (`registerSecret`), bearer
+ * tokens and signed-URL parameters are cut out of the finished line, wherever
+ * they ended up in it (an error message, a URL, a JSON-encoded body).
+ */
+const scrubOutput = format((info) => {
+	const line = (info as any)[MESSAGE];
+	if (typeof line === "string") (info as any)[MESSAGE] = scrubString(line);
+	return info;
+})();
+
+/**
+ * First step, on the logger itself: a value logged under a credential-like
+ * key (`username`, `password`, `authToken`, ...) is registered as a secret, so
+ * `scrubOutput` removes it from this line and from every later one, then
+ * `redactFormat` masks by key name.
+ */
+export const redactionFormat = format.combine(
+	format((info) => {
+		registerSecretsIn(info);
+		return info;
+	})(),
+	redactFormat
+);
+
 /** One JSON line per event; used for the log files and the service console. */
-const jsonFormat = format.combine(
+export const jsonFormat = format.combine(
 	format.errors({ stack: true }),
 	format.splat(),
 	format.timestamp(),
-	jsonLogFormat
+	jsonLogFormat,
+	scrubOutput
 );
 
 const consoleTransport = new transports.Console({
+	// Keep stdout clean for piped output (`history --format csv > f`).
+	stderrLevels: ["error", "warn"],
 	format: format.combine(
 		format.errors({ stack: true }),
 		format.splat(),
 		format.colorize(),
-		getPrettyFormat()
+		getPrettyFormat(),
+		scrubOutput
 	),
 });
 
@@ -91,18 +123,20 @@ const logger = createLogger({
 	level: DEBUG_MODE ? "debug" : "info",
 	// On the logger, not a transport, so every transport (and any added later)
 	// only ever sees masked credentials.
-	format: redactFormat,
+	format: redactionFormat,
 
 	transports: [
 		consoleTransport,
 		new transports.File({
 			format: jsonFormat,
 			filename: sillyLogFile,
+			options: { flags: "a", mode: 0o600 },
 			level: "silly",
 		}),
 		new transports.File({
 			format: jsonFormat,
 			filename: debugLogFile,
+			options: { flags: "a", mode: 0o600 },
 			level: "debug",
 		}),
 	],
@@ -112,6 +146,8 @@ type LogMethodOptions = {
 	level?: string;
 	scope?: string;
 	message?: string;
+	/** Positions of arguments that hold credentials; they are never logged. */
+	secretArgs?: number[];
 	[key: string]: any;
 };
 
@@ -120,9 +156,13 @@ type LogMethodOptions = {
  * Default level is "silly".
  * */
 export function LogMethod(
-	{ level = "silly", scope, message, ...rest }: LogMethodOptions = {
-		level: "silly",
-	}
+	{
+		level = "silly",
+		scope,
+		message,
+		secretArgs = [],
+		...rest
+	}: LogMethodOptions = { level: "silly" }
 ) {
 	return function (
 		target: any,
@@ -133,6 +173,7 @@ export function LogMethod(
 		const argNames = paramNames(originalMethod);
 
 		descriptor.value = function (...args: any[]) {
+			for (const index of secretArgs) registerSecret(args[index]);
 			const fn = scope || target.constructor.name;
 			if (message) {
 				logger.verbose(message, {

@@ -1,5 +1,5 @@
 import { describe, test, expect, beforeEach, afterEach } from "bun:test";
-import LibroFmClient from "../LibroFmClient";
+import LibroFmClient, { CredentialsError } from "../LibroFmClient";
 import { Backoff } from "../lib/Backoff";
 import { metrics } from "../lib/Metrics";
 
@@ -133,7 +133,7 @@ describe("service re-login", () => {
 		expect(books).toHaveLength(1);
 		expect(calls.map((c) => `${c.method} ${c.path}`)).toEqual([
 			"POST /oauth/token",
-			"GET /api/v7/library",
+			"GET /api/v12/library",
 		]);
 		expect(calls[1].authorization).toBe(`Bearer ${NEW_TOKEN}`);
 		expect(config.authToken).toBe(NEW_TOKEN);
@@ -153,7 +153,7 @@ describe("service re-login", () => {
 
 		await scan(client);
 
-		expect(calls.map((c) => c.path)).toEqual(["/api/v7/library"]);
+		expect(calls.map((c) => c.path)).toEqual(["/api/v12/library"]);
 		expect(calls[0].authorization).toBe("Bearer token-old");
 		expect(snapshot().loginOk).toBe(before.loginOk);
 	});
@@ -168,9 +168,9 @@ describe("service re-login", () => {
 
 		expect(books).toHaveLength(1);
 		expect(calls.map((c) => `${c.method} ${c.path}`)).toEqual([
-			"GET /api/v7/library",
+			"GET /api/v12/library",
 			"POST /oauth/token",
-			"GET /api/v7/library",
+			"GET /api/v12/library",
 		]);
 		expect(calls[0].authorization).toBe("Bearer token-old");
 		expect(calls[2].authorization).toBe(`Bearer ${NEW_TOKEN}`);
@@ -191,9 +191,9 @@ describe("service re-login", () => {
 
 		expect(await scan(client)).toHaveLength(1);
 		expect(calls.map((c) => c.path)).toEqual([
-			"/api/v7/library",
+			"/api/v12/library",
 			"/oauth/token",
-			"/api/v7/library",
+			"/api/v12/library",
 		]);
 	});
 
@@ -224,6 +224,24 @@ describe("service re-login", () => {
 		expect(after.scanFailed).toBe(before.scanFailed + 2);
 		expect(after.scanErrors).toBe(before.scanErrors + 2);
 		expect(after.loginFailed).toBe(before.loginFailed + 1);
+	});
+
+	test("a login Libro.fm rejects (JSON error body) is a CredentialsError: the service stops on it", async () => {
+		const { client, config } = makeClient();
+		libraryResponses = [() => failure(401)];
+		// Bad credentials get a JSON 401; an empty 401 is the ELB gate and is retried.
+		loginResponses = [() => json({ error: "invalid_grant" }, 401)];
+		const before = snapshot();
+
+		const result = scan(client);
+		await expect(result).rejects.toThrow(CredentialsError);
+		await expect(result).rejects.toThrow(/rejected the username or password/);
+
+		expect(config.authToken).toBeUndefined();
+		const after = snapshot();
+		expect(after.scanFailed).toBe(before.scanFailed + 1);
+		expect(after.loginFailed).toBe(before.loginFailed + 1);
+		expect(calls.map((c) => c.path)).toEqual(["/api/v12/library", "/oauth/token"]);
 	});
 
 	test("after the backoff elapses the login is attempted again; success clears the backoff", async () => {
@@ -266,7 +284,7 @@ describe("service re-login", () => {
 		// Swallowed as today: empty library, which the scan accounting counts as an error.
 		expect(await scan(client)).toEqual([]);
 
-		expect(calls.map((c) => c.path)).toEqual(["/oauth/token", "/api/v7/library"]);
+		expect(calls.map((c) => c.path)).toEqual(["/oauth/token", "/api/v12/library"]);
 		const after = snapshot();
 		expect(after.loginOk).toBe(before.loginOk + 1);
 		expect(after.scanFailed).toBe(before.scanFailed + 1);
@@ -288,7 +306,7 @@ describe("service re-login", () => {
 
 		expect(await scan(client)).toEqual([]);
 
-		expect(calls.map((c) => c.path)).toEqual(["/api/v7/library"]);
+		expect(calls.map((c) => c.path)).toEqual(["/api/v12/library"]);
 		expect(config.authToken).toBeUndefined();
 		const after = snapshot();
 		expect(after.fetchErrors).toBe(before.fetchErrors + 1);
@@ -318,7 +336,7 @@ describe("service re-login", () => {
 		const { client } = makeClient({ token: undefined, credentials: false });
 		const before = snapshot();
 
-		await expect(scan(client)).rejects.toThrow(/no stored credentials/);
+		await expect(scan(client)).rejects.toThrow(/No username or password to log in with/);
 
 		expect(calls).toEqual([]);
 		const after = snapshot();
@@ -374,7 +392,7 @@ describe("CLI behaviour (autoRelogin off) is unchanged", () => {
 
 		expect(await client.getLibrary()).toEqual({});
 
-		expect(calls.map((c) => c.path)).toEqual(["/api/v7/library"]);
+		expect(calls.map((c) => c.path)).toEqual(["/api/v12/library"]);
 		expect(config.authToken).toBeUndefined();
 		expect(snapshot().fetchErrors).toBe(before.fetchErrors + 1);
 	});
