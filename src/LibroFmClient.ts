@@ -7,6 +7,12 @@ import Config from "@/lib/Config";
 import { metrics } from "@/lib/Metrics";
 import State from "@/lib/State";
 import { DOWNLOAD_DIR } from "@/lib/Directories";
+import { safePathSegment } from "@/lib/Security";
+import {
+	buildHistory,
+	trackLengthsFromState,
+	type HistoryEntry,
+} from "@/lib/History";
 
 const scope = "LibroFmClient";
 
@@ -71,7 +77,7 @@ export default class LibroFmClient {
 	}
 
 	/** Logs in to the Libro.fm API and saves the authToken in the config. */
-	@LogMethod({ scope, message: "Logging in..." })
+	@LogMethod({ scope, message: "Logging in...", secretArgs: [0, 1] })
 	async login(username: string, password: string) {
 		try {
 			const data = await APIHandler.fetchLoginData(username, password);
@@ -214,8 +220,10 @@ export default class LibroFmClient {
 				.filter(Boolean)
 				.join(" - ");
 
+			// Each part comes from the API; keep it a single, safe path segment.
 			const filename = [authors, series, title]
 				.filter(Boolean)
+				.map((part) => safePathSegment(String(part)))
 				.join("/");
 
 			const [path, zipped_files] = await DownloadCLient.downloadFiles(
@@ -248,6 +256,22 @@ export default class LibroFmClient {
 		const library = await this.getLibrary();
 		const newBooks = this.state.findDiff(library);
 		return newBooks;
+	}
+
+	/**
+	 * Per-title listening history (added, last played, finished, position,
+	 * bookmarks), most recently played first. Optionally limited to ISBNs.
+	 */
+	@LogMethod({ scope, message: "Building listening history..." })
+	async getHistory(isbns: string[] = []): Promise<HistoryEntry[]> {
+		const library = await this.getLibrary();
+		const books = isbns.length
+			? isbns.map((isbn) => library[isbn]).filter(Boolean)
+			: Object.values(library);
+		return buildHistory(
+			books,
+			trackLengthsFromState(this.state.downloadedAudioBooks)
+		);
 	}
 
 	/** Fetches the download URLs for a specific book. */

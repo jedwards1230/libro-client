@@ -273,9 +273,9 @@ describe("what the logger writes", () => {
 
 		// the flow really happened: old token rejected, login, new token used
 		expect(seen).toEqual([
-			`/api/v7/library Bearer ${OLD_TOKEN}`,
+			`/api/v12/library Bearer ${OLD_TOKEN}`,
 			"/oauth/token ",
-			`/api/v7/library Bearer ${NEW_TOKEN}`,
+			`/api/v12/library Bearer ${NEW_TOKEN}`,
 		]);
 		expectNoSecrets(captured);
 		expect(captured).toContain("APIHandler.fetchLibrary");

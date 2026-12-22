@@ -10,6 +10,7 @@
  * `error` / `stack` fields stay in the raw stdout line.
  */
 import { format } from "winston";
+import { scrubString } from "./Security";
 
 export const DEFAULT_LOGGER = "libro";
 
@@ -259,7 +260,9 @@ export function createJsonLog(
 	}
 ): JsonLog {
 	const emit = (level: string) => (msg: string, fields: LogFields = {}) =>
-		write(formatJsonLine({ ...fields, level, logger: scope, msg }));
+		// Registered secrets, bearer tokens and signed-URL parameters never
+		// leave the process, here as in the winston transports.
+		write(scrubString(formatJsonLine({ ...fields, level, logger: scope, msg })));
 	return {
 		debug: emit("debug"),
 		info: emit("info"),
