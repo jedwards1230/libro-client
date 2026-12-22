@@ -18,16 +18,19 @@ bun run service.ts
 
 ```
 cli.ts              — CLI entry point (yargs commands: list, get, check, history)
-service.ts          — Long-running service (polls for new books every 30s)
+service.ts          — Long-running service (polls for new books every 30s, serves /metrics)
 src/
   LibroFmClient.ts  — Main client: login, getLibrary, downloadBook, getNewBooks, getHistory
   APIHandler.ts     — HTTP layer: login, library, download-manifest endpoints
   lib/
     Config.ts       — Credentials config (env vars + JSON file in data/config/)
     Directories.ts  — Path constants (data/, downloads/, logs/, cache/, config/)
+    Backoff.ts      — Exponential backoff for login attempts (1 min doubling to 30 min)
     DownloadClient.ts — File download + zip extraction
     InputHandler.ts — Interactive prompts (@inquirer/* for credentials, selection)
+    LogFormat.ts    — One-JSON-line log formatting (pure; used by Logger.ts and the service)
     Logger.ts       — Winston logger + @LogMethod decorator (redacts credentials)
+    Metrics.ts      — Hand-rolled Prometheus registry + /metrics server (no dependencies)
     Security.ts     — Secret redaction, libro.fm host check, path guards, 0600 file writes
     History.ts      — Per-title listening history from library user_metadata (text/JSON/CSV)
     State.ts        — Local book state (data/config/state.json)
@@ -93,18 +96,57 @@ is a second, hand-maintained reference (`LIBRO_FM_HEADERS` in its Dockerfile).
 |----------|----------|-------------|
 | `LIBROFM_USERNAME` | No | Libro.fm account email (fallback to interactive prompt) |
 | `LIBROFM_PASSWORD` | No | Libro.fm account password (fallback to interactive prompt) |
+| `METRICS_PORT` | No | Port for the service's Prometheus `/metrics` endpoint (default `9464`; invalid values warn and fall back) |
 
 Only the username, auth token and download directory are persisted to `data/config/config.json`
 (mode `0600`; `data/` is `0700`). The password is never written to disk — a fresh login takes it
 from `LIBROFM_PASSWORD` or an interactive prompt, and an old config that still holds one is
 rewritten without it on the next start.
 
+## Metrics
+
+`service.ts` starts `startMetricsServer()` (`src/lib/Metrics.ts`) before anything else: `GET /metrics` on `0.0.0.0:${METRICS_PORT ?? 9464}`, Prometheus text format 0.0.4, no dependencies. `404` for other paths, `405` for non-GET. If the port is taken it logs a warning and the sync loop carries on. The endpoint is **unauthenticated and cluster-internal**; never expose it publicly.
+
+| Metric | Type | Labels | Meaning |
+|--------|------|--------|---------|
+| `libro_last_successful_sync_timestamp_seconds` | gauge | none | Unix time a scan last completed with no error: `client.getNewBooks()` returned and no library fetch error was swallowed during it. With or without new books. `0` until the first success |
+| `libro_last_scan_timestamp_seconds` | gauge | none | Unix time the last scan attempt finished, success or not. `0` until the first scan finishes |
+| `libro_scans_total` | counter | `result`: `success`, `error` | Scans finished (both series start at 0) |
+| `libro_books_downloaded_total` | counter | none | Books actually downloaded |
+| `libro_errors_total` | counter | `stage`: `scan`, `download` | Errors by stage (both series start at 0) |
+| `libro_login_total` | counter | `result`: `success`, `error` | Login attempts (both series start at 0) |
+| `libro_library_fetch_errors_total` | counter | none | Library fetch errors swallowed by `LibroFmClient.getLibrary()` |
+
+These names are a contract with the alert rules that consume them; do not rename them. Event-to-series logic lives in `createLibroMetrics()` (`trackScan`, `recordLibraryFetchError`, `recordDownload`, `recordDownloadError`) so it is tested without importing `service.ts`, which starts the loop on import.
+
+`LibroFmClient.getLibrary()` swallows a library-fetch error: it clears the auth token and returns an empty library instead of throwing. It records `libro_library_fetch_errors_total`, and `service.ts` runs each scan through `metrics.trackScan()`, which counts the scan as an error if it threw **or** if a fetch error was swallowed during it. So the last-success gauge only advances on a real sync. Alert on `time() - libro_last_successful_sync_timestamp_seconds` together with the error counters.
+
+## Re-login (service only)
+
+`service.ts` builds the client with `autoRelogin: true`; the CLI does not, and keeps its old behaviour exactly (login in `init()` only, `Not logged in` thereafter). In service mode `getLibrary()`:
+
+1. If there is no token, calls `ensureLoggedIn()` first (stored credentials from env or `config.json`; no prompt).
+2. If the fetch fails with HTTP 401/403 (`ApiError.status`, see `isAuthError()` in `APIHandler.ts`) and it has not logged in during this call, clears the token, logs in once and retries the page once. A recovered scan is a normal success.
+3. Any other failure, or a rejection of a freshly issued token, takes the old swallow path (token cleared, empty library, counted as a failed scan) and also records a failure on the login `Backoff`.
+
+`ensureLoggedIn()` refuses to attempt a login while the backoff is running (1 min, doubling to 30 min; reset after a fetch succeeds), so the scan fails with `Not logged in; next login attempt in Ns` and a bad password or an API gate cannot hammer the login endpoint. At most one login per scan.
+
+## Logging
+
+The service logs one JSON object per line on stdout (`useJsonConsole()` + `createJsonLog()`; `src/lib/LogFormat.ts`). Fields suit the log shipper (Grafana Alloy): `ts` (RFC3339), `level` and `logger` (a stable scope), which become labels, and `msg`. Errors add `error` (message) and `stack` (one string). The shipper stores only `msg`, so `msg` includes the error text (`Sync run failed: Not logged in`); the full `error`/`stack` fields are in the raw stdout line.
+
+Credentials never reach the logs: `redactFormat` (`src/lib/LogFormat.ts`) runs on the winston logger itself (so on every transport and on `data/logs/*.log`), masking values under keys named like `password`, `token`, `authorization`, `secret` or `key`, plus `Bearer` credentials and JSON-encoded bodies; `@LogMethod` also masks positional arguments by parameter name. On top of that, every finished line (winston transports and `createJsonLog`) goes through `scrubString()`; see "Handling secrets".
+
+The CLI stays human-readable: `Logger.ts` switches the console to JSON only when `useJsonConsole()` is called (the service does; `cli.ts` does not), because TTY detection would wrap piped output such as `libro check --json | jq`. The `data/logs/*.log` files are JSON lines for both. Do not use `console.*` in the service or `Metrics.ts`: Bun prints a source excerpt for `console.error(error)`, which splits one event over many lines.
+
 ## Handling secrets
 
-- `@LogMethod` logs every argument at `silly` level, and `silly.log` is always written. All log
-  output goes through `redact()`/`scrubString()` in `src/lib/Security.ts`: sensitive keys
-  (`password`, `*token*`, `Authorization`, `username`, …), bearer tokens, signed-URL query
-  params, and any value passed to `registerSecret()` are replaced with `[REDACTED]`.
+- `@LogMethod` logs every argument at `silly` level, and `silly.log` is always written. Every
+  finished log line goes through `scrubString()` in `src/lib/Security.ts`: bearer tokens,
+  signed-URL query params, and any value passed to `registerSecret()` are replaced with
+  `[REDACTED]`. A value logged under a credential-like key (`password`, `*token*`,
+  `Authorization`, `username`, …) is registered on sight (`registerSecretsIn`), and
+  `redactFormat` (see "Logging") masks by key name before that.
 - A new method that takes a credential positionally must declare it:
   `@LogMethod({ scope, secretArgs: [0] })`. `Config` registers the values it holds.
 - The bearer token is only sent to `https://libro.fm` and its subdomains (`isLibroFmUrl`);

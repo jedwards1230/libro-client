@@ -1,18 +1,19 @@
 import { describe, test, expect, beforeEach } from "bun:test";
 
 // Imports the real logger (unlike Logger.test.ts) so the redaction runs through
-// the exact format the file transports use.
-import { getFormat, LogMethod } from "../lib/Logger";
+// the exact formats the logger and its file transports use.
+import { jsonFormat, redactionFormat, LogMethod } from "../lib/Logger";
 import { persistedConfig } from "../lib/Config";
 import { forgetSecrets, registerSecret } from "../lib/Security";
 
 const MESSAGE = Symbol.for("message");
 
 function render(info: Record<string, any>): string {
-	const out = getFormat(true).transform(
+	const redacted = redactionFormat.transform(
 		{ level: "silly", ...info } as any,
 		{}
 	) as any;
+	const out = jsonFormat.transform(redacted, {}) as any;
 	return out[MESSAGE];
 }
 
