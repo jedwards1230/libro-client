@@ -32,10 +32,13 @@ jobs:
 
       - name: Summary
         if: always()
+        env:
+          # Branch names are untrusted input: never put them in the script itself.
+          BRANCH: ${{ github.head_ref || github.ref_name }}
         run: |
           echo "## Test Results" >> $GITHUB_STEP_SUMMARY
           echo "" >> $GITHUB_STEP_SUMMARY
-          echo "- **Branch**: \`${{ github.head_ref || github.ref_name }}\`" >> $GITHUB_STEP_SUMMARY
+          echo "- **Branch**: \`$BRANCH\`" >> $GITHUB_STEP_SUMMARY
           echo "- **Bun version**: $(bun --version)" >> $GITHUB_STEP_SUMMARY
           echo "- **Status**: ${{ job.status }}" >> $GITHUB_STEP_SUMMARY
 
